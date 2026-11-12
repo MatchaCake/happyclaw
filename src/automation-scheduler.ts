@@ -55,6 +55,7 @@ import {
   saveAutomationRun,
   trimAutomationRuns,
 } from './automation-store.js';
+import { getChannelFromJid } from './channel-prefixes.js';
 import { TIMEZONE } from './config.js';
 import { logger } from './logger.js';
 
@@ -220,6 +221,37 @@ function summarize(text: string | null, max = 300): string | null {
   const trimmed = text?.trim();
   if (!trimmed) return null;
   return trimmed.length > max ? `${trimmed.slice(0, max)}…` : trimmed;
+}
+
+/**
+ * Channels whose connector splits a long text into messages of its own
+ * size, so a completion notice can carry the whole result there. Every other
+ * channel keeps the short summary.
+ */
+const FULL_TEXT_NOTICE_CHANNELS: ReadonlySet<string> = new Set(['telegram']);
+/** Longest result a completion notice carries in full, in characters. */
+export const AUTOMATION_NOTICE_FULL_TEXT_MAX = 12_000;
+const FULL_TEXT_CUT_NOTE = '…（全文见会话）';
+
+/** What a completion notice says after「已完成：」on the given IM route. */
+function completionNoticeBody(
+  text: string | null,
+  routeJid: string,
+): string | null {
+  if (!FULL_TEXT_NOTICE_CHANNELS.has(getChannelFromJid(routeJid)))
+    return summarize(text);
+  let body = text?.trim();
+  if (!body) return null;
+  if (body.length > AUTOMATION_NOTICE_FULL_TEXT_MAX) {
+    let end = AUTOMATION_NOTICE_FULL_TEXT_MAX;
+    // Never cut a surrogate pair in half.
+    const last = body.charCodeAt(end - 1);
+    if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+    body = `${body.slice(0, end)}${FULL_TEXT_CUT_NOTE}`;
+  }
+  // A result of several lines starts on a line of its own, so that its first
+  // line (a heading, a list item) renders as written.
+  return body.includes('\n') ? `\n\n${body}` : body;
 }
 
 export interface AutomationEngineOptions {
@@ -943,7 +975,7 @@ export class AutomationEngine implements AutomationScheduler {
       automation.execution === 'agent' &&
       sessionRoute !== null;
     if (answeredInChat || run.silenced) return;
-    const summary = summarize(run.resultText);
+    const summary = completionNoticeBody(run.resultText, imRoute);
     if (summary) {
       await send(imRoute, `自动化「${automation.name}」已完成：${summary}`);
     } else if (automation.execution === 'agent') {
